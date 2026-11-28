@@ -149,13 +149,13 @@ class Wizard(tk.Tk):
 
     def show(self):
         self.clear()
-        self.back_btn.state(["!disabled"] if 0 < self.page < 4 else ["disabled"])
+        self.back_btn.state(["!disabled"] if 0 < self.page < self.pages.index(self.page_install) else ["disabled"])
         self.next_btn.state(["!disabled"])
         self.next_btn.configure(text="Next >")
         self.pages[self.page]()
 
     def next(self):
-        if self.page == 2:
+        if self.pages[self.page] == self.page_location:
             if not self.location_ok():
                 return
         if self.page == len(self.pages) - 1:
@@ -170,7 +170,7 @@ class Wizard(tk.Tk):
             self.show()
 
     def cancel(self):
-        if self.installer and self.page == 4:
+        if self.installer and self.pages[self.page] == self.page_install:
             if not messagebox.askyesno("DOOM RING Setup", "Stop the setup? The mod will not be complete."):
                 return
             self.installer.cancel()
@@ -417,7 +417,9 @@ class Wizard(tk.Tk):
 
     def finished(self, error):
         if error is None:
-            self.page = 4
+            # (the Done page by position: a fixed number pointed at the install page again once the
+            # texture page was added, and the setup installed over and over - user report 1.4.2)
+            self.page = self.pages.index(self.page_done)
             self.show()
             return
         self.step_lbl.configure(text=f"Setup stopped: {error}", foreground=RED)

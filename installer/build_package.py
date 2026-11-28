@@ -11,9 +11,12 @@ bin/ffmpeg.exe: FFmpeg (GPL v3, gyan.dev build), portable - run from bin/ by the
 
     python installer/build_package.py [--zip]
 """
+import io
+import re
 import shutil
 import subprocess
 import sys
+import tokenize
 import zipfile
 from pathlib import Path
 
@@ -71,6 +74,63 @@ def setup_files():
     for t in TOOLS:
         (s / "tools" / t).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPO / "tools" / t, s / "tools" / t)
+
+
+def _code_tokens(src):
+    """The Python source's tokens without comments and blank-line tokens (for the strip check)."""
+    out = []
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type in (tokenize.COMMENT, tokenize.NL):
+            continue
+        out.append((tok.type, tok.string))
+    return out
+
+
+def strip_py_comments(path):
+    """Release rule (user, 2026-11-24): shipped scripts carry no code comments. Strings and
+    docstrings are code and stay. Lines that held only a comment are dropped; the result must
+    tokenize to exactly the same code, or the build stops."""
+    src = path.read_text(encoding="utf-8")
+    comments = {}
+    for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+        if tok.type == tokenize.COMMENT:
+            comments[tok.start[0]] = tok.start[1]
+    lines = src.splitlines(keepends=True)
+    out = []
+    for i, line in enumerate(lines, 1):
+        if i in comments:
+            code = line[:comments[i]].rstrip()
+            if not code:
+                continue
+            line = code + ("\n" if line.endswith("\n") else "")
+        out.append(line)
+    new = "".join(out)
+    if _code_tokens(new) != _code_tokens(src):
+        raise RuntimeError(f"comment strip changed the code of {path}")
+    compile(new, str(path), "exec")
+    path.write_text(new, encoding="utf-8")
+    return src.count("#") - new.count("#")
+
+
+def strip_bat_comments(path):
+    """Batch files: REM / :: lines go."""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    keep = [l for l in lines if not re.match(r"\s*(rem\b|::)", l, re.I)]
+    path.write_text("".join(keep), encoding="utf-8")
+
+
+def strip_comments(root):
+    n = 0
+    for p in sorted(root.rglob("*")):
+        if "runtime" in p.relative_to(root).parts:
+            continue
+        if p.suffix in (".py", ".pyw"):
+            strip_py_comments(p)
+            n += 1
+        elif p.suffix == ".bat":
+            strip_bat_comments(p)
+            n += 1
+    print(f"comments stripped from {n} shipped scripts")
 
 
 def binaries():
@@ -171,6 +231,7 @@ def main():
     payload()
     setup_licences(OUT / "license")
     launcher()
+    strip_comments(OUT)
     # the icon (user, 2026-10-09): the wizard window uses <package>/doomring.ico, the desktop shortcut
     # <install>/doomring.ico (the setup exe has it built in)
     icon = REPO / "installer" / "icon" / "doomring.ico"

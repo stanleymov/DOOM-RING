@@ -5198,10 +5198,13 @@ pub fn ground_height(at: Vec3, step: f32) -> Option<f32> {
     if GROUND_WORLD_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
         return world;
     }
-    // The higher of the two: where the camera filter misses a walk surface the body stands on, the
-    // character filter has it; everywhere else the answer stays what it was.
+    // The character floor (what the game walks the body on) wins when it's higher - the camera
+    // filter misses some walk surfaces (Ashen Capital stairs) - and when it's only a little lower:
+    // the world floor 0.2 m above it held the body too high for the boss fog's prompt at Castle Morne
+    // (Leonine Misbegotten: no prompt in Doom mode, user report 1.4.2). Far below (a lift deck over
+    // its shaft) the world floor stays.
     match (world, ground_height_with(at, step, CHR_GROUND_FILTER)) {
-        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(w), Some(c)) => Some(if c >= w || w - c <= 0.5 { c } else { w }),
         (a, b) => a.or(b),
     }
 }

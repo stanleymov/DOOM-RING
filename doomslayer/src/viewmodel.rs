@@ -618,6 +618,10 @@ struct Gpu {
     root: ID3D12RootSignature,
     psos: HashMap<i32, ID3D12PipelineState>,
     srv_heap: ID3D12DescriptorHeap,
+    /// CPU-only twin of srv_heap: every SRV is written here and copied over. D3D12 copies
+    /// descriptors only FROM non-shader-visible heaps - copying out of srv_heap itself crashed the
+    /// NVIDIA driver on a GTX 1050 Ti (null read in nvwgf2umx.dll, invisible hands; issue #7 dump).
+    srv_stage: ID3D12DescriptorHeap,
     srv_next: u32,
     srv_inc: u32,
     dsv_heap: ID3D12DescriptorHeap,
@@ -850,6 +854,12 @@ impl Gpu {
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
+            let srv_stage: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: SRV_CAPACITY,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })?;
             let dsv_heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
                 NumDescriptors: 1,
@@ -874,6 +884,7 @@ impl Gpu {
                 psos: HashMap::new(),
                 srv_inc: device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
                 srv_heap,
+                srv_stage,
                 // slots: 0 scene, 1 light probe (t6 of the gun pass), 2 frame after the gun (FXAA),
                 // 3 spare, 4 gun depth (FXAA), 5 scene again + 6 last probe (t5/t6 of the probe pass)
                 srv_next: 7,
@@ -1285,8 +1296,8 @@ impl Gpu {
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
                 };
-                self.device.CreateShaderResourceView(&pr, Some(&srv), self.srv_cpu(1));
-                self.device.CreateShaderResourceView(&q, Some(&srv), self.srv_cpu(6));
+                self.put_srv(&pr, &srv, 1);
+                self.put_srv(&q, &srv, 6);
                 self.probe = Some((pr, q, rtv));
             }
             if self.probe_pso.is_none() {
@@ -1368,7 +1379,7 @@ impl Gpu {
                     Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                     Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
                 };
-                self.device.CreateShaderResourceView(&res, Some(&srv), self.srv_cpu(2));
+                self.put_srv(&res, &srv, 2);
                 if let Some(old) = self.post.take() {
                     self.keepalive.push((self.frame, old.0));
                 }
@@ -1423,8 +1434,8 @@ impl Gpu {
                         Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
                     },
                 };
-                self.device.CreateShaderResourceView(&res, Some(&srv), self.srv_cpu(0));
-                self.device.CreateShaderResourceView(&res, Some(&srv), self.srv_cpu(5));
+                self.put_srv(&res, &srv, 0);
+                self.put_srv(&res, &srv, 5);
                 if let Some(old) = self.scene.take() {
                     self.keepalive.push((self.frame, old.0));
                 }
@@ -1492,7 +1503,7 @@ impl Gpu {
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
             };
-            self.device.CreateShaderResourceView(&res, Some(&srv), self.srv_cpu(4));
+            self.put_srv(&res, &srv, 4);
             if let Some(old) = self.depth.take() {
                 self.keepalive.push((self.frame, old.0));
             }
@@ -1501,10 +1512,26 @@ impl Gpu {
         Ok(())
     }
 
+    /// Slot `i` in the CPU-only staging heap (written by put_srv, read by copies).
     fn srv_cpu(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let mut h = unsafe { self.srv_stage.GetCPUDescriptorHandleForHeapStart() };
+        h.ptr += (i * self.srv_inc) as usize;
+        h
+    }
+
+    /// Slot `i` in the shader-visible heap: only ever a copy destination.
+    fn srv_visible(&self, i: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         let mut h = unsafe { self.srv_heap.GetCPUDescriptorHandleForHeapStart() };
         h.ptr += (i * self.srv_inc) as usize;
         h
+    }
+
+    /// An SRV at `slot`: written into the staging heap, then copied to the shader-visible one.
+    unsafe fn put_srv(&self, res: &ID3D12Resource, desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, slot: u32) {
+        unsafe {
+            self.device.CreateShaderResourceView(res, Some(desc), self.srv_cpu(slot));
+            self.device.CopyDescriptorsSimple(1, self.srv_visible(slot), self.srv_cpu(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
     }
 
     fn srv_gpu(&self, i: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -1545,7 +1572,7 @@ impl Gpu {
                     Texture2D: D3D12_TEX2D_SRV { MipLevels: p.fp.len() as u32, ..Default::default() },
                 },
             };
-            self.device.CreateShaderResourceView(&p.tex, Some(&srv), self.srv_cpu(slot));
+            self.put_srv(&p.tex, &srv, slot);
             self.keepalive.push((self.frame, p.up));
             self.keepalive.push((usize::MAX, p.tex));
         }
@@ -1572,6 +1599,7 @@ impl Gpu {
     fn copy_srv(&mut self, from: u32, to: u32) {
         unsafe {
             self.device.CopyDescriptorsSimple(1, self.srv_cpu(to), self.srv_cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            self.device.CopyDescriptorsSimple(1, self.srv_visible(to), self.srv_cpu(to), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
     }
 
@@ -1943,10 +1971,7 @@ fn pre_render(
     target: &ID3D12Resource,
     rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
 ) {
-    let Some(pose) = POSE.lock().ok().and_then(|p| p.clone()) else { return };
-    if !pose.visible {
-        return;
-    }
+    let pose = POSE.lock().ok().and_then(|p| p.clone());
     let mut guard = GPU.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_none() {
         match unsafe { Gpu::new(device) } {
@@ -1958,6 +1983,13 @@ fn pre_render(
         }
     }
     let gpu = guard.as_mut().unwrap();
+    // Nothing to draw yet (title screen, loading, menus): the guns' textures load meanwhile. They
+    // used to start with the first gun on screen, so a gun picked in the first ~8 s waited for its
+    // textures before the draw animation (user, 1.4.3).
+    let Some(pose) = pose.filter(|p| p.visible) else {
+        unsafe { gpu.warm_textures(cl) };
+        return;
+    };
     if BLEND_RESET.swap(false, std::sync::atomic::Ordering::Relaxed) {
         gpu.blend = Blend::default();
     }
